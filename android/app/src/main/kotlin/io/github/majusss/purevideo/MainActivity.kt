@@ -1,5 +1,6 @@
 package io.github.majusss.purevideo
 
+import android.app.ActivityManager
 import android.app.UiModeManager
 import android.content.ComponentName
 import android.content.Context
@@ -52,6 +53,40 @@ class MainActivity : AudioServiceActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "isTv" -> result.success(isTelevision())
+                // Dane do trybu TV Lite (Sony Bravia Android 9: sdk=28, ~2 GB RAM, 4K).
+                // Dart (DeviceUtils/TvPerformance) na tej podstawie wyłącza
+                // cienie, gradienty i animację szerokości kart w 4K.
+                "getDeviceInfo" -> {
+                    try {
+                        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                        val memInfo = ActivityManager.MemoryInfo()
+                        am?.getMemoryInfo(memInfo)
+                        val display = windowManager.defaultDisplay
+                        @Suppress("DEPRECATION")
+                        val w = display.width
+                        @Suppress("DEPRECATION")
+                        val h = display.height
+                        result.success(
+                            mapOf(
+                                "sdkInt" to Build.VERSION.SDK_INT,
+                                "totalRamMb" to ((memInfo.totalMem / 1024 / 1024).toInt()),
+                                "screenWidthPx" to w,
+                                "screenHeightPx" to h,
+                                "isLowRamDevice" to (am?.isLowRamDevice ?: false)
+                            )
+                        )
+                    } catch (e: Exception) {
+                        result.success(
+                            mapOf(
+                                "sdkInt" to Build.VERSION.SDK_INT,
+                                "totalRamMb" to 0,
+                                "screenWidthPx" to 0,
+                                "screenHeightPx" to 0,
+                                "isLowRamDevice" to false
+                            )
+                        )
+                    }
+                }
                 else -> result.notImplemented()
             }
         }

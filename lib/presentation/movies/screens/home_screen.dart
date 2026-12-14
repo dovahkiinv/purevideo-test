@@ -10,6 +10,7 @@ import 'package:purevideo/core/services/watched_service.dart';
 import 'package:purevideo/core/utils/device_utils.dart';
 import 'package:purevideo/core/utils/supported_enum.dart';
 import 'package:purevideo/core/utils/tv_nav_controller.dart';
+import 'package:purevideo/core/utils/tv_performance.dart';
 import 'package:purevideo/data/models/movie_model.dart';
 import 'package:purevideo/data/models/watched_model.dart';
 import 'package:purevideo/di/injection_container.dart';
@@ -143,11 +144,12 @@ class MovieListItem extends StatelessWidget {
                   ),
                 ),
               ),
-              const Positioned(
-                top: 6,
-                left: 6,
-                child: PureVideoPosterBadge(size: 11),
-              ),
+              if (TvPerformance.badgeOnEveryCard)
+                const Positioned(
+                  top: 6,
+                  left: 6,
+                  child: PureVideoPosterBadge(size: 11),
+                ),
               if (topRank != null && topRank! <= 10)
                 Positioned(
                   top: 0,
@@ -790,7 +792,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         },
                         child: CustomScrollView(
                           controller: _verticalScrollController,
-                          cacheExtent: 400,
+                          cacheExtent: TvPerformance.verticalCacheExtent,
                           slivers: [
                             if (!isWide)
                               SliverToBoxAdapter(
@@ -1233,13 +1235,15 @@ class _HomeScreenState extends State<HomeScreen> {
               borderRadius: BorderRadius.circular(18),
               border: Border.all(color: Colors.white.withAlpha(32), width: 1.0),
               color: const Color(0xFF16161B),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x88000000),
-                  blurRadius: 30,
-                  offset: Offset(0, 14),
-                ),
-              ],
+              boxShadow: TvPerformance.enableShadows
+                  ? const [
+                      BoxShadow(
+                        color: Color(0x88000000),
+                        blurRadius: 30,
+                        offset: Offset(0, 14),
+                      ),
+                    ]
+                  : const [],
             ),
             child: RepaintBoundary(
               child: ClipRRect(
@@ -1264,54 +1268,57 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                     ),
-                    // TryBox obsidian + crimson ambient wash
-                    Container(
-                      decoration: const BoxDecoration(
-                        gradient: RadialGradient(
-                          center: Alignment(-0.82, -0.35),
-                          radius: 1.25,
-                          colors: [
-                            Color(0x32E50914),
-                            Color(0x00121212),
-                          ],
+                    // Jeden prosty overlay na słabym TV zamiast radialnego
+                    // wash + dwóch gradientów w pełnej rozdzielczości 4K.
+                    if (TvPerformance.enableExpensiveGradients) ...[
+                      Container(
+                        decoration: const BoxDecoration(
+                          gradient: RadialGradient(
+                            center: Alignment(-0.82, -0.35),
+                            radius: 1.25,
+                            colors: [
+                              Color(0x32E50914),
+                              Color(0x00121212),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                    Container(
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.centerLeft,
-                          end: Alignment.centerRight,
-                          stops: [0.0, 0.34, 0.65, 1.0],
-                          colors: [
-                            Color(0xFF121212),
-                            Color(0xF0121212),
-                            Color(0x70121212),
-                            Color(0x10121212),
-                          ],
+                      Container(
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.centerLeft,
+                            end: Alignment.centerRight,
+                            stops: [0.0, 0.34, 0.65, 1.0],
+                            colors: [
+                              Color(0xFF121212),
+                              Color(0xF0121212),
+                              Color(0x70121212),
+                              Color(0x10121212),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                    Container(
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.bottomCenter,
-                          end: Alignment.topCenter,
-                          stops: [0.0, 0.38, 1.0],
-                          colors: [
-                            Color(0xD8121212),
-                            Color(0x00121212),
-                            Color(0x28121212),
-                          ],
+                      Container(
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.bottomCenter,
+                            end: Alignment.topCenter,
+                            stops: [0.0, 0.38, 1.0],
+                            colors: [
+                              Color(0xD8121212),
+                              Color(0x00121212),
+                              Color(0x28121212),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
+                    ] else
+                      Container(color: const Color(0x99121212)),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(32, 22, 24, 22),
-                      child: ListenableBuilder(
-                        listenable: _previewService,
-                        builder: (context, _) {
-                          final preview = _previewService.getCached(movie);
+                      child: ValueListenableBuilder<TvMoviePreview?>(
+                        valueListenable: _previewService.listenableFor(movie),
+                        builder: (context, preview, _) {
                           final yearStr = pvYearForMovie(movie, preview);
                           final metaParts = <String>[
                             catTag,
@@ -1853,10 +1860,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 left: 16,
                 right: 16,
                 bottom: 16,
-                child: ListenableBuilder(
-                  listenable: _previewService,
-                  builder: (context, _) {
-                    final preview = _previewService.getCached(movie);
+                child: ValueListenableBuilder<TvMoviePreview?>(
+                  valueListenable: _previewService.listenableFor(movie),
+                  builder: (context, preview, _) {
                     final yearStr = pvYearForMovie(movie, preview);
                     final metaParts = <String>[
                       catTag,

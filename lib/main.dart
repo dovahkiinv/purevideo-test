@@ -11,11 +11,13 @@ import 'package:hive/hive.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:purevideo/core/services/media_service.dart';
+import 'package:purevideo/core/services/poster_cache_service.dart';
 import 'package:purevideo/core/services/extra_sources_service.dart';
 import 'package:purevideo/core/services/app_update_service.dart';
 import 'package:purevideo/core/services/settings_service.dart';
 import 'package:purevideo/core/services/watched_service.dart';
 import 'package:purevideo/core/utils/device_utils.dart';
+import 'package:purevideo/core/utils/tv_performance.dart';
 import 'package:purevideo/di/adapters_container.dart';
 import 'package:purevideo/di/injection_container.dart';
 import 'package:purevideo/presentation/global/widgets/app.dart';
@@ -23,14 +25,46 @@ import 'package:serious_python/serious_python.dart';
 
 import 'firebase_options.dart';
 
+class _TvMemoryPressureObserver with WidgetsBindingObserver {
+  @override
+  void didHaveMemoryPressure() {
+    if (!TvPerformance.lite) return;
+    PosterCacheService.instance.trimMemoryCache();
+    final imageCache = PaintingBinding.instance.imageCache;
+    imageCache.clear();
+    imageCache.clearLiveImages();
+  }
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Wykrywamy TV przed cięższymi initami. Na API 28/małym RAM pomijamy
+  // Analytics i odkładamy uruchomienie interpretera Pythona do po pierwszej
+  // klatce, aby start UI nie konkurował z nawigacją pilotem.
+  await DeviceUtils.init();
+  final lite = TvPerformance.lite;
+  if (DeviceUtils.isTv) {
+    debugPrint(
+      'TV profile: sdk=${DeviceUtils.sdkInt}, '
+      'ram=${DeviceUtils.totalRamMb}MB, '
+      'display=${DeviceUtils.screenWidthPx}x${DeviceUtils.screenHeightPx}, '
+      'lite=$lite',
+    );
+  }
+  if (lite) {
+    WidgetsBinding.instance.addObserver(_TvMemoryPressureObserver());
+  }
 
   try {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
     );
-    FirebaseAnalytics.instance;
+    // Analytics na TV nie daje nic (brak kliknięć myszą, pilot), a kosztuje
+    // sieć + pamięć w tle. Crashlytics zostaje (tanie, tylko przy błędzie).
+    if (!lite) {
+      FirebaseAnalytics.instance;
+    }
     FlutterError.onError = (errorDetails) {
       try {
         FirebaseCrashlytics.instance.recordFlutterFatalError(errorDetails);
@@ -47,9 +81,7 @@ void main() async {
   }
 
   try {
-    await FastCachedImageConfig.init(
-      clearCacheAfter: const Duration(days: 7),
-    );
+    await FastCachedImageConfig.init(clearCacheAfter: const Duration(days: 7));
   } catch (e) {
     debugPrint('FastCachedImageConfig init error: $e');
   }
@@ -75,10 +107,13 @@ void main() async {
     debugPrint('MediaService init skipped: $e');
   }
 
-  await DeviceUtils.init();
+  // ImageCache: na 2 GB TV 56 MB + 160 wpisów = presja na GC i swap.
+  // Lite: 24 MB / 80 wpisów (TvPerformance). Telefony bez zmian.
   if (DeviceUtils.isTv) {
-    PaintingBinding.instance.imageCache.maximumSize = 160;
-    PaintingBinding.instance.imageCache.maximumSizeBytes = 56 * 1024 * 1024;
+    PaintingBinding.instance.imageCache.maximumSize =
+        TvPerformance.imageCacheEntries;
+    PaintingBinding.instance.imageCache.maximumSizeBytes =
+        TvPerformance.imageCacheBytes;
   }
 
   SystemChrome.setSystemUIOverlayStyle(
@@ -118,11 +153,20 @@ void main() async {
     }
   } catch (_) {}
 
-  SeriousPython.run('app/app.zip').then((log) {
-    debugPrint('Python log: $log');
-  }).catchError((error) {
-    debugPrint('Error executing Python code: $error');
-  });
-
   runApp(PureVideoApp());
+
+  // Python (serious_python) startuje interpreter + rozpakowuje app.zip —
+  // na słabym TV to kilka sekund 100% CPU na A53. Nie startujemy go
+  // przed runApp(), tylko po pierwszej klatce (i z opóźnieniem na Lite),
+  // żeby pierwsze przesunięcie pilotem nie zacinało się od init Pythona.
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    if (lite) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+    }
+    SeriousPython.run('app/app.zip').then((log) {
+      debugPrint('Python log: $log');
+    }).catchError((error) {
+      debugPrint('Error executing Python code: $error');
+    });
+  });
 }

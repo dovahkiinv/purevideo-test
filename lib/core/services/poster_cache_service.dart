@@ -9,15 +9,13 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pointycastle/digests/sha256.dart';
 import 'package:purevideo/core/services/webview_service.dart';
+import 'package:purevideo/core/utils/tv_performance.dart';
 
 class PosterCandidate {
   final String url;
   final Map<String, String>? headers;
 
-  const PosterCandidate({
-    required this.url,
-    this.headers,
-  });
+  const PosterCandidate({required this.url, this.headers});
 }
 
 class _SlotRequest {
@@ -29,19 +27,27 @@ class PosterCacheService {
   PosterCacheService._();
   static final PosterCacheService instance = PosterCacheService._();
 
-  static const int _maxConcurrent = 6;
-  static const int _maxMemoryEntries = 260;
+  // Na TV Lite (Sony Bravia 2 GB): 2 pobierania naraz i 80 plakatów w RAM.
+  // Wcześniej 6 / 260 — przy ~300 KB na plakat to >100 MB tylko na ten cache,
+  // plus ImageCache Fluttera i mpv. Efekt: swap, GC i zacięcia przy scrollu.
+  static int get _maxConcurrent => TvPerformance.maxConcurrentPosters;
+  static int get _maxMemoryEntries => TvPerformance.maxMemoryPosters;
+  static int get _maxMemoryBytes => TvPerformance.maxMemoryPosterBytes;
 
-  final Dio _dio = Dio(BaseOptions(
-    connectTimeout: const Duration(seconds: 6),
-    receiveTimeout: const Duration(seconds: 9),
-    responseType: ResponseType.bytes,
-    followRedirects: true,
-    maxRedirects: 4,
-    validateStatus: (status) => status != null && status >= 200 && status < 400,
-  ));
+  final Dio _dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 6),
+      receiveTimeout: const Duration(seconds: 9),
+      responseType: ResponseType.bytes,
+      followRedirects: true,
+      maxRedirects: 4,
+      validateStatus: (status) =>
+          status != null && status >= 200 && status < 400,
+    ),
+  );
 
   final LinkedHashMap<String, Uint8List> _memoryCache = LinkedHashMap();
+  int _memoryBytes = 0;
   final Map<String, Future<Uint8List?>> _inFlight = {};
   final Map<String, DateTime> _failedUntil = {};
   final List<_SlotRequest> _waitQueue = [];
@@ -68,8 +74,7 @@ class PosterCacheService {
   }
 
   static String _hashUrl(String url) {
-    final digest =
-        SHA256Digest().process(Uint8List.fromList(utf8.encode(url)));
+    final digest = SHA256Digest().process(Uint8List.fromList(utf8.encode(url)));
     return digest.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
@@ -124,11 +129,25 @@ class PosterCacheService {
   }
 
   void _putMemory(String key, Uint8List bytes) {
-    _memoryCache.remove(key);
+    final old = _memoryCache.remove(key);
+    if (old != null) _memoryBytes -= old.length;
     _memoryCache[key] = bytes;
-    while (_memoryCache.length > _maxMemoryEntries) {
-      _memoryCache.remove(_memoryCache.keys.first);
+    _memoryBytes += bytes.length;
+    // LRU po liczbie wpisów ORAZ po bajtach — na 2 GB TV sama liczba
+    // nie chroni przed OOM, bo plakaty mają różny rozmiar.
+    while (_memoryCache.length > _maxMemoryEntries ||
+        _memoryBytes > _maxMemoryBytes) {
+      final firstKey = _memoryCache.keys.first;
+      final removed = _memoryCache.remove(firstKey);
+      if (removed != null) _memoryBytes -= removed.length;
     }
+  }
+
+  /// Zwolnienie RAM-u, np. przy przejściu w tło / wyjściu z Home.
+  /// Na słabym TV to różnica między płynnym powrotem a restartem aplikacji.
+  void trimMemoryCache() {
+    _memoryCache.clear();
+    _memoryBytes = 0;
   }
 
   Uint8List? getCachedSync(
@@ -179,8 +198,11 @@ class PosterCacheService {
     final url = candidate.url.trim();
     if (url.isEmpty || !url.startsWith('http')) return null;
 
-    final mem = _memoryCache[url];
-    if (mem != null) return mem;
+    final mem = _memoryCache.remove(url);
+    if (mem != null) {
+      _memoryCache[url] = mem; // LRU hit
+      return mem;
+    }
 
     final failUntil = _failedUntil[url];
     if (failUntil != null && DateTime.now().isBefore(failUntil)) {
@@ -207,8 +229,11 @@ class PosterCacheService {
     await _acquireSlot();
     try {
       // Re-check memory cache after waiting in queue
-      final memAfterWait = _memoryCache[url];
-      if (memAfterWait != null) return memAfterWait;
+      final memAfterWait = _memoryCache.remove(url);
+      if (memAfterWait != null) {
+        _memoryCache[url] = memAfterWait;
+        return memAfterWait;
+      }
 
       final reqHeaders = <String, String>{
         'User-Agent': WebViewService.cleanUserAgent,
@@ -244,7 +269,11 @@ class PosterCacheService {
       _failedUntil.remove(url);
       _putMemory(url, bytes);
       if (cacheFile != null) {
-        unawaited(cacheFile.writeAsBytes(bytes, flush: false).catchError((_) => cacheFile!));
+        unawaited(
+          cacheFile
+              .writeAsBytes(bytes, flush: false)
+              .catchError((_) => cacheFile!),
+        );
       }
       return bytes;
     } catch (e) {

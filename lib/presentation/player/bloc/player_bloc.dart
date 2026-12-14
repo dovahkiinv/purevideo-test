@@ -14,6 +14,7 @@ import 'package:purevideo/core/services/cast_proxy_service.dart';
 import 'package:purevideo/core/services/media_service.dart';
 import 'package:purevideo/core/services/watched_service.dart';
 import 'package:purevideo/core/utils/supported_enum.dart';
+import 'package:purevideo/core/utils/tv_performance.dart';
 import 'package:purevideo/data/models/movie_model.dart';
 import 'package:purevideo/data/repositories/movie_repository.dart';
 import 'package:purevideo/data/repositories/video_source_repository.dart';
@@ -151,8 +152,8 @@ class PlayerBloc extends Bloc<PlayerEvent, PlayerState> {
 
   Future<void> _initMediaKit() async {
     _player = Player(
-      configuration: const PlayerConfiguration(
-        bufferSize: 32 * 1024 * 1024,
+      configuration: PlayerConfiguration(
+        bufferSize: TvPerformance.playerBufferBytes,
       ),
     );
 
@@ -167,10 +168,22 @@ class PlayerBloc extends Bloc<PlayerEvent, PlayerState> {
       final dynamic nativePlayer = _player.platform;
       await nativePlayer.setProperty('audio-channels', 'stereo');
       await nativePlayer.setProperty('cache', 'yes');
-      await nativePlayer.setProperty('cache-secs', '60');
-      await nativePlayer.setProperty('demuxer-readahead-secs', '30');
-      await nativePlayer.setProperty('demuxer-max-bytes', '33554432');
-      await nativePlayer.setProperty('demuxer-max-back-bytes', '16777216');
+      await nativePlayer.setProperty(
+        'cache-secs',
+        '${TvPerformance.playerCacheSecs}',
+      );
+      await nativePlayer.setProperty(
+        'demuxer-readahead-secs',
+        '${TvPerformance.playerReadaheadSecs}',
+      );
+      await nativePlayer.setProperty(
+        'demuxer-max-bytes',
+        '${TvPerformance.playerDemuxerMaxBytes}',
+      );
+      await nativePlayer.setProperty(
+        'demuxer-max-back-bytes',
+        '${TvPerformance.playerDemuxerBackBytes}',
+      );
       await nativePlayer.setProperty('cache-pause', 'yes');
       await nativePlayer.setProperty('cache-pause-initial', 'no');
       await nativePlayer.setProperty('cache-pause-wait', '1');

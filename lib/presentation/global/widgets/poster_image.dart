@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:purevideo/core/services/poster_cache_service.dart';
+import 'package:purevideo/core/utils/tv_performance.dart';
 
 class PosterImage extends StatefulWidget {
   final String url;
@@ -20,7 +21,9 @@ class PosterImage extends StatefulWidget {
     this.title,
     this.fit = BoxFit.cover,
     this.alignment = Alignment.topCenter,
-    this.decodeWidth = 280,
+    // 0 = auto (TV Lite: 176, telefon: 280). Jawne wartości (hero 600)
+    // nadal działają, ale na Lite są przycinane w build().
+    this.decodeWidth = 0,
   });
 
   static String normalizeUrl(String raw, {bool smallCard = true}) {
@@ -65,24 +68,51 @@ class _PosterImageState extends State<PosterImage> {
   Uint8List? _bytes;
   bool _failed = false;
   int _loadEpoch = 0;
+  ImageProvider? _provider;
+  int _providerWidth = 0;
 
-  bool get _isSmallCard => widget.decodeWidth <= 420;
+  /// Efektywna szerokość dekodowania. Na Lite wszystkie obrazy kartowe
+  /// (w tym wywołania z jawnym decodeWidth: 300) ograniczamy do 176 px;
+  /// duże bannery/detail hero do 480 px.
+  int get _effectiveDecodeWidth {
+    final requested = widget.decodeWidth > 0
+        ? widget.decodeWidth
+        : TvPerformance.posterDecodeWidth;
+    if (!TvPerformance.lite) return requested;
+    if (widget.decodeWidth > 420) return TvPerformance.heroDecodeWidth;
+    return requested < TvPerformance.posterDecodeWidth
+        ? requested
+        : TvPerformance.posterDecodeWidth;
+  }
+
+  bool get _isSmallCard {
+    final requested = widget.decodeWidth > 0
+        ? widget.decodeWidth
+        : TvPerformance.posterDecodeWidth;
+    return requested <= 420;
+  }
 
   List<PosterCandidate> _normalizedFallbacks() {
     return widget.fallbacks
-        .map((c) => PosterCandidate(
-              url: PosterImage.normalizeUrl(c.url, smallCard: _isSmallCard),
-              headers: c.headers,
-            ))
+        .map(
+          (c) => PosterCandidate(
+            url: PosterImage.normalizeUrl(c.url, smallCard: _isSmallCard),
+            headers: c.headers,
+          ),
+        )
         .where((c) => c.url.isNotEmpty)
         .toList();
   }
 
   void _initLoad() {
     _loadEpoch++;
+    _provider = null;
+    _providerWidth = 0;
     final epoch = _loadEpoch;
-    final cleanUrl =
-        PosterImage.normalizeUrl(widget.url, smallCard: _isSmallCard);
+    final cleanUrl = PosterImage.normalizeUrl(
+      widget.url,
+      smallCard: _isSmallCard,
+    );
     final fallbacks = _normalizedFallbacks();
 
     if (cleanUrl.isEmpty && fallbacks.isEmpty) {
@@ -91,8 +121,10 @@ class _PosterImageState extends State<PosterImage> {
       return;
     }
 
-    final memHit = PosterCacheService.instance
-        .getCachedSync(cleanUrl, fallbacks: fallbacks);
+    final memHit = PosterCacheService.instance.getCachedSync(
+      cleanUrl,
+      fallbacks: fallbacks,
+    );
     if (memHit != null) {
       _bytes = memHit;
       _failed = false;
@@ -103,11 +135,7 @@ class _PosterImageState extends State<PosterImage> {
     _failed = false;
 
     PosterCacheService.instance
-        .loadPoster(
-      cleanUrl,
-      headers: widget.headers,
-      fallbacks: fallbacks,
-    )
+        .loadPoster(cleanUrl, headers: widget.headers, fallbacks: fallbacks)
         .then((data) {
       if (!mounted || epoch != _loadEpoch) return;
       setState(() {
@@ -135,6 +163,12 @@ class _PosterImageState extends State<PosterImage> {
         oldWidget.fallbacks.length != widget.fallbacks.length) {
       _initLoad();
     }
+  }
+
+  @override
+  void dispose() {
+    _loadEpoch++; // unieważnia oczekujące .then() — brak setState po dispose
+    super.dispose();
   }
 
   Widget _buildFallback() {
@@ -180,20 +214,28 @@ class _PosterImageState extends State<PosterImage> {
     if (bytes == null) {
       return Container(color: const Color(0xFF1A1A1A));
     }
-    final provider = ResizeImage.resizeIfNeeded(
-      widget.decodeWidth,
-      null,
-      MemoryImage(bytes),
+    // Provider tworzymy RAZ (cache w stanie), nie przy każdym buildzie —
+    // focus/scroll nie powinien tworzyć nowych MemoryImage/ResizeImage.
+    final decodeWidth = _effectiveDecodeWidth;
+    if (_provider == null || _providerWidth != decodeWidth) {
+      _providerWidth = decodeWidth;
+      _provider = ResizeImage.resizeIfNeeded(
+        decodeWidth,
+        null,
+        MemoryImage(bytes),
+      );
+    }
+    final image = Image(
+      image: _provider!,
+      fit: widget.fit,
+      alignment: widget.alignment,
+      filterQuality: FilterQuality.low,
+      gaplessPlayback: true,
+      errorBuilder: (_, __, ___) => _buildFallback(),
     );
-    return RepaintBoundary(
-      child: Image(
-        image: provider,
-        fit: widget.fit,
-        alignment: widget.alignment,
-        filterQuality: FilterQuality.low,
-        gaplessPlayback: true,
-        errorBuilder: (_, __, ___) => _buildFallback(),
-      ),
-    );
+    // Na nowszych urządzeniach zachowujemy dotychczasową izolację repaintów;
+    // na TV Lite odrzucamy dodatkową warstwę per plakat (karty mają już
+    // granice repaintu na poziomie elementu/wiersza).
+    return TvPerformance.lite ? image : RepaintBoundary(child: image);
   }
 }

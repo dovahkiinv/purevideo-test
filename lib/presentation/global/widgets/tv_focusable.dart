@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:purevideo/core/utils/tv_performance.dart';
 
 class TvFocusable extends StatefulWidget {
   final Widget child;
@@ -39,6 +41,41 @@ class TvFocusable extends StatefulWidget {
 class _TvFocusableState extends State<TvFocusable> {
   bool _isFocused = false;
 
+  void _ensureVisibleIfClipped() {
+    final child = context.findRenderObject();
+    if (child == null || !child.attached) return;
+
+    var needsScroll = false;
+    RenderObject? ancestor = child.parent;
+    while (ancestor != null) {
+      if (ancestor is RenderAbstractViewport && ancestor is RenderBox) {
+        final targetRect = MatrixUtils.transformRect(
+          child.getTransformTo(ancestor),
+          child.paintBounds,
+        );
+        final viewportRect = ancestor.paintBounds;
+        if (targetRect.left < viewportRect.left ||
+            targetRect.top < viewportRect.top ||
+            targetRect.right > viewportRect.right ||
+            targetRect.bottom > viewportRect.bottom) {
+          needsScroll = true;
+          break;
+        }
+      }
+      ancestor = ancestor.parent;
+    }
+
+    // Scrolling a fully visible tile to an alignment on every focus change
+    // makes D-pad navigation feel like it is fighting the user.
+    if (!needsScroll) return;
+    Scrollable.ensureVisible(
+      context,
+      alignment: widget.ensureVisibleAlignment,
+      duration: Duration(milliseconds: TvPerformance.lite ? 80 : 140),
+      curve: Curves.easeOut,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     Widget content = Container(
@@ -55,7 +92,7 @@ class _TvFocusableState extends State<TvFocusable> {
       child: widget.child,
     );
 
-    if (widget.focusScale != 1.0) {
+    if (widget.focusScale != 1.0 && TvPerformance.animateFocusScale) {
       content = AnimatedScale(
         scale: _isFocused ? widget.focusScale : 1.0,
         duration: const Duration(milliseconds: 110),
@@ -83,14 +120,7 @@ class _TvFocusableState extends State<TvFocusable> {
             widget.onFocusChange?.call(focused);
             if (focused && widget.ensureVisibleOnFocus) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) {
-                  Scrollable.ensureVisible(
-                    context,
-                    alignment: widget.ensureVisibleAlignment,
-                    duration: const Duration(milliseconds: 140),
-                    curve: Curves.easeOut,
-                  );
-                }
+                if (mounted) _ensureVisibleIfClipped();
               });
             }
           },

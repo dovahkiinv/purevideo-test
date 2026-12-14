@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
+
 import 'package:flutter/foundation.dart';
 import 'package:purevideo/core/services/merg_service.dart';
+import 'package:purevideo/core/utils/tv_performance.dart';
 import 'package:purevideo/data/models/movie_model.dart';
 import 'package:purevideo/data/repositories/filmweb/filmweb_info_repository.dart';
 
@@ -16,13 +19,49 @@ class TvMoviePreview {
   });
 }
 
-/// Lightweight debounced + single-hit Filmweb metadata cache for TV UI (zero network spam).
-class TvPreviewService extends ChangeNotifier {
+class _PreviewListenable extends ChangeNotifier
+    implements ValueListenable<TvMoviePreview?> {
+  _PreviewListenable(this._value);
+
+  TvMoviePreview? _value;
+  int _activeListenerCount = 0;
+
+  @override
+  TvMoviePreview? get value => _value;
+
+  set value(TvMoviePreview? next) {
+    if (identical(_value, next)) return;
+    _value = next;
+    notifyListeners();
+  }
+
+  bool get hasActiveListeners => _activeListenerCount > 0;
+
+  @override
+  void addListener(VoidCallback listener) {
+    super.addListener(listener);
+    _activeListenerCount++;
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (_activeListenerCount > 0) _activeListenerCount--;
+  }
+}
+
+/// Debounced Filmweb metadata cache. Each title has its own ValueListenable,
+/// so fetching a preview updates only the currently interested hero/card footer
+/// instead of rebuilding every TV row on the screen.
+class TvPreviewService {
   final FilmwebInfoRepository _filmwebRepo;
 
   TvPreviewService(this._filmwebRepo);
 
-  final Map<String, TvMoviePreview> _cache = {};
+  final LinkedHashMap<String, TvMoviePreview> _cache =
+      LinkedHashMap<String, TvMoviePreview>();
+  final LinkedHashMap<String, _PreviewListenable> _notifiers =
+      LinkedHashMap<String, _PreviewListenable>();
   final Set<String> _inFlight = {};
   final Set<String> _failed = {};
   Timer? _debounce;
@@ -40,8 +79,37 @@ class TvPreviewService extends ChangeNotifier {
     return '$norm|${isSeries ? "s" : "m"}';
   }
 
-  TvMoviePreview? getCached(MovieModel movie) {
-    return _cache[_keyFor(movie)];
+  TvMoviePreview? getCached(MovieModel movie) => _cache[_keyFor(movie)];
+
+  /// A stable, per-title listenable. Reusing it prevents every preview response
+  /// from notifying all home rows at once.
+  ValueListenable<TvMoviePreview?> listenableFor(MovieModel movie) {
+    final key = _keyFor(movie);
+    final existing = _notifiers.remove(key);
+    if (existing != null) {
+      _notifiers[key] = existing;
+      return existing;
+    }
+
+    final notifier = _PreviewListenable(_cache[key]);
+    _notifiers[key] = notifier;
+    _trimNotifiers(protectedKey: key);
+    return notifier;
+  }
+
+  void _trimNotifiers({required String protectedKey}) {
+    const maxNotifiers = 32;
+    if (_notifiers.length <= maxNotifiers) return;
+    final keys = _notifiers.keys.toList(growable: false);
+    for (final key in keys) {
+      if (_notifiers.length <= maxNotifiers) break;
+      if (key == protectedKey) continue;
+      final notifier = _notifiers[key];
+      if (notifier != null && !notifier.hasActiveListeners) {
+        _notifiers.remove(key);
+        notifier.dispose();
+      }
+    }
   }
 
   void requestPreview(MovieModel movie) {
@@ -54,7 +122,7 @@ class TvPreviewService extends ChangeNotifier {
     }
 
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 450), () {
+    _debounce = Timer(TvPerformance.previewDebounce, () {
       _fetchPreview(movie, key);
     });
   }
@@ -67,9 +135,12 @@ class TvPreviewService extends ChangeNotifier {
     final cleanQuery = movie.title
         .replaceAll(RegExp(r'\(\d{4}\)'), '')
         .replaceAll(
-            RegExp(r'\b(PL|LEKTOR|NAPISY|DUBBING|HD|CAM|4K)\b',
-                caseSensitive: false),
-            '')
+          RegExp(
+            r'\b(PL|LEKTOR|NAPISY|DUBBING|HD|CAM|4K)\b',
+            caseSensitive: false,
+          ),
+          '',
+        )
         .trim();
 
     if (cleanQuery.isEmpty) {
@@ -83,15 +154,18 @@ class TvPreviewService extends ChangeNotifier {
           .timeout(const Duration(seconds: 4));
 
       if (match != null) {
-        _cache[key] = TvMoviePreview(
+        final preview = TvMoviePreview(
           year: match.year > 1900 ? match.year : null,
           plot: match.plot.trim(),
           originalTitle: match.originalTitle.trim(),
         );
+        _cache.remove(key);
+        _cache[key] = preview;
         if (_cache.length > 120) {
           _cache.remove(_cache.keys.first);
         }
-        notifyListeners();
+        final notifier = _notifiers[key];
+        if (notifier != null) notifier.value = preview;
       } else {
         _failed.add(key);
       }
@@ -102,9 +176,11 @@ class TvPreviewService extends ChangeNotifier {
     }
   }
 
-  @override
   void dispose() {
     _debounce?.cancel();
-    super.dispose();
+    for (final notifier in _notifiers.values) {
+      notifier.dispose();
+    }
+    _notifiers.clear();
   }
 }
